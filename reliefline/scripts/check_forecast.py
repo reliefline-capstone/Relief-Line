@@ -126,7 +126,8 @@ with app.app_context():
         largest = int(max(with_packs)) if with_packs else 0
 
         window = P._forecast_window(12)
-        events_12 = sum(art["climatology"].get(d.month, 0.0) for d in window) * L["p_relief"]
+        events_12 = sum(art["climatology"].get(d.month, 0.0) * (L.get("month_weights") or {}).get(d.month, 1.0)
+                        for d in window) * L["p_relief"]
         raw = events_12 * L["severity"]["high"]
         check(f"{lgu}: 12-month stockpile = expected relief events x per-storm P90, buffer on the stockpile only",
               f12["p90_before_buffer"] == int(round(raw))

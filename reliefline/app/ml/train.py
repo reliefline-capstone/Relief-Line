@@ -9,7 +9,7 @@ from app.utils.timezone import ph_now, ph_today
 import numpy as np
 import joblib
 
-MODEL_VERSION = "two-stage-lgu-sim"
+MODEL_VERSION = "two-stage-lgu-sim-month"
 ARTIFACT_PATH = os.path.join(os.path.dirname(__file__), "artifacts", "food_pack_demand.joblib")
 
 # Fallback safety buffer, used only when the season simulation can't calibrate one (too little data).
@@ -523,6 +523,50 @@ def severity_scenarios(events):
     }
 
 
+# How many 'average calendar storms' each month's own history is pulled toward. A month with few storms on record
+# leans on the municipality's overall average, so one huge storm (e.g. Paolo, Oct 2025) can't decide alone.
+SEVERITY_PRIOR_EVENTS = 2.0
+
+
+# Packs given for each storm on the PAGASA calendar, with the month it hit. A combined relief report
+# (e.g. Santa Barbara's Aug 2026 report for Luis, Maymay, Neneng and Pilandok) is shared evenly among its storms;
+# a calendar storm with no relief report counts as 0 packs, so months whose storms rarely needed relief weigh less.
+def _packs_per_calendar_storm(events, calendar_by_key):
+    packs = {key: 0.0 for key in calendar_by_key}
+    for ev in events.values():
+        total = _event_total_and_known(ev["records"])[0]
+        keys = [k for k in ev["typhoon_keys"] if k in calendar_by_key]
+        if total > 0 and keys:
+            for k in keys:
+                packs[k] += total / len(keys)
+    out = []
+    for key, (start, key_date, _year) in calendar_by_key.items():
+        d = _as_date(key_date) or _as_date(start)
+        if d:
+            out.append((d.month, packs[key]))
+    return out
+
+
+# Per municipality: how much relief each month's storms have needed, compared with its average calendar storm
+# (packs per storm on the PAGASA list, storms without relief = 0). Each month's average is shrunk toward the
+# overall average (SEVERITY_PRIOR_EVENTS), then all months are scaled so a full year's total is unchanged -
+# this only moves need between months.
+def month_severity_weights(events, calendar_by_key, climatology):
+    sized = _packs_per_calendar_storm(events, calendar_by_key)
+    if not sized:
+        return {m: 1.0 for m in range(1, 13)}
+    overall = sum(t for _, t in sized) / len(sized)
+    raw = {}
+    for m in range(1, 13):
+        totals = [t for mm, t in sized if mm == m]
+        shrunk = (sum(totals) + SEVERITY_PRIOR_EVENTS * overall) / (len(totals) + SEVERITY_PRIOR_EVENTS)
+        raw[m] = shrunk / overall if overall > 0 else 1.0
+    year_rate = sum(climatology.values())
+    weighted = sum(climatology.get(m, 0.0) * raw[m] for m in range(1, 13))
+    scale = year_rate / weighted if weighted > 0 else 1.0
+    return {m: raw[m] * scale for m in range(1, 13)}
+
+
 # 95% confidence interval of the expected packs per PAGASA typhoon (P(relief) x average typhoon size).
 # Bootstrap: resample the typhoon list and the relief totals 5,000 times; fixed seed so retrains match.
 def expected_need_ci(events, all_typhoon_keys, level=0.95, n_boot=5000, seed=0):
@@ -855,6 +899,8 @@ def train_and_persist():
             "share_floor": SHARE_FLOOR,
             "p_relief": p_relief(events, all_keys),
             "severity": severity_scenarios(events),
+            # Month multipliers: months with worse storms in this municipality's history get more of the need.
+            "month_weights": month_severity_weights(events, calendar_by_key, climatology),
             "expected_ci": expected_need_ci(events, all_keys),
             # Real storm sizes, used to simulate seasons for the prediction interval.
             "event_sizes": event_sizes(events),

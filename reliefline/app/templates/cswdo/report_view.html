@@ -27,7 +27,7 @@
             <div class="rpt-filter-chips">
                 {{ icon('list', 14, '#2c5aa0') }}
                 <strong>Filters:</strong>
-                <span class="rpt-chip">Event: {{ report.event_name }}</span>
+                <span class="rpt-chip">{{ "Event" if report.event_label == "Typhoon Event" else report.event_label }}: {{ report.event_name }}</span>
                 <span class="rpt-chip">Municipality: {{ report.municipality_label }}</span>
                 <span class="rpt-chip">Date: {{ report.coverage }}</span>
             </div>
@@ -52,7 +52,7 @@
             {% set doc_title = report.title %}
             {% set doc_meta = [
                 ("Coverage", report.coverage),
-                ("Typhoon Event", report.event_name),
+                (report.event_label or "Typhoon Event", report.event_name),
                 ("Municipality", report.municipality_label),
                 ("Date Generated", report.date_generated.strftime('%B %d, %Y')),
                 ("No. of Records", report.record_count),

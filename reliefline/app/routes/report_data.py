@@ -158,7 +158,15 @@ REPORT_TYPES = {
         "description": "Demand forecast, burn rate analysis, warehouse forecast, and system recommendations.",
         "icon": "trending-up",
     },
+    "stockpile_allocation": {
+        "title": "Barangay Stockpile Allocation Report",
+        "description": "Each barangay's current stock, 12-month projected need, recommended stockpile, packs to give, and other-disasters reserve.",
+        "icon": "shield",
+    },
 }
+
+# How many months ahead the Stockpile Allocation report forecasts (same as the Barangay Breakdown default).
+STOCKPILE_HORIZON_MONTHS = 12
 
 
 # Formats a date for reports (e.g. October 23, 2026).
@@ -441,6 +449,96 @@ def _build_analytics(filters):
     }
 
 
+# Collects the data for the Stockpile Allocation report: per barangay, its current food pack stock,
+# the 12-month projected need (95% CI), the recommended stockpile if the season is bad, the packs the CSWDO
+# still has to give to reach that stockpile, and the year-round 'other disasters' reserve.
+def _build_stockpile_allocation(filters):
+    from app.ml import predict as ml_predict
+    from app.models.barangay_inventory import BarangayInventory
+
+    months = STOCKPILE_HORIZON_MONTHS
+    multi_lgu = len(filters["lgus"]) > 1
+    rows, missing, window = [], [], None
+    totals = {"stock": 0, "low": 0, "high": 0, "expected": 0, "rec": 0, "give": 0, "reserve": 0}
+    has_ci = True
+
+    for lgu in filters["lgus"]:
+        lgu_forecast = ml_predict.forecast_lgu(lgu, months)
+        if lgu_forecast is None:
+            missing.append(f"No trained forecast for {lgu} - it is left out of this report.")
+            continue
+        if window is None and lgu_forecast["months"]:
+            first, last = lgu_forecast["months"][0], lgu_forecast["months"][-1]
+            window = f"{first['label']} {first['year']} - {last['label']} {last['year']}"
+
+        by_id = {b.barangay_id: b for b in Barangay.query.filter_by(city_municipality=lgu).all()}
+        on_hand = dict(BarangayInventory.query.with_entities(
+            BarangayInventory.barangay_id, BarangayInventory.quantity_available
+        ).filter(
+            BarangayInventory.barangay_id.in_(list(by_id)),
+            BarangayInventory.item_type == "food_pack",
+        ).all())
+
+        # Same order as the Barangay Breakdown on Predictive Analytics: largest share of the forecast first.
+        for share in sorted(ml_predict.share_breakdown(lgu), key=lambda r: r["share"], reverse=True):
+            b = by_id[share["barangay_id"]]
+            fb = ml_predict.forecast_barangay(b, months)
+            stock = on_hand.get(b.barangay_id)
+            expected = fb["horizon_total"] if fb else 0
+            low = fb["horizon_ci_low"] if fb else None
+            high = fb["horizon_ci_high"] if fb else None
+            recommended = fb["horizon_p90"] if fb else 0
+            to_give = max(recommended - (stock or 0), 0)
+            reserve = b.reserve_packs
+
+            if low is None or high is None:
+                has_ci = False
+                need_txt = f"{expected:,}"
+            else:
+                need_txt = f"{low:,} - {high:,}"
+                totals["low"] += low
+                totals["high"] += high
+            totals["stock"] += stock or 0
+            totals["expected"] += expected
+            totals["rec"] += recommended
+            totals["give"] += to_give
+            totals["reserve"] += reserve
+
+            rows.append([len(rows) + 1] + ([lgu] if multi_lgu else []) + [
+                b.barangay_name,
+                f"{stock:,}" if stock is not None else "No record",
+                need_txt,
+                f"{recommended:,}",
+                f"{to_give:,}",
+                f"{reserve:,}",
+            ])
+
+    columns = ["#"] + (["Municipality"] if multi_lgu else []) + [
+        "Barangay", "Current Stock", f"Projected Need, 95% CI ({months} mo)",
+        "Recommended if Bad Season", "Packs to Give", "Other Disasters Reserve",
+    ]
+    if not rows:
+        return {"columns": columns, "rows": [], "notes": missing or None, "window": window, "record_count": 0}
+
+    record_count = len(rows)
+    total_need = f"{totals['low']:,} - {totals['high']:,}" if has_ci else f"{totals['expected']:,}"
+    rows.append(["", "TOTAL"] + ([""] if multi_lgu else []) + [
+        f"{totals['stock']:,}", total_need, f"{totals['rec']:,}",
+        f"{totals['give']:,}", f"{totals['reserve']:,}",
+    ])
+    notes = [
+        f"Forecast window: {window} ({months} months)." if window else f"Forecast window: next {months} months.",
+        "Projected Need is the 95% confidence interval of the expected typhoon food pack need over the window."
+        if has_ci else "Projected Need is the expected typhoon food pack need over the window.",
+        "Recommended if Bad Season is the stockpile to hold in case the typhoon season is worse than usual.",
+        "Packs to Give = Recommended if Bad Season minus the barangay's current stock (0 when it already has enough).",
+        "Other Disasters Reserve is kept on hand all year for disasters the typhoon model cannot predict "
+        "(fire, earthquake, etc.) and is on top of Packs to Give.",
+        f"Total packs to prepare (Packs to Give + Other Disasters Reserve): {totals['give'] + totals['reserve']:,}.",
+    ] + missing
+    return {"columns": columns, "rows": rows, "notes": notes, "window": window, "record_count": record_count}
+
+
 BUILDERS = {
     "relief_requests": _build_relief_requests,
     "distribution": _build_distribution,
@@ -449,6 +547,7 @@ BUILDERS = {
     "municipality_summary": _build_municipality_summary,
     "typhoon_summary": _build_typhoon_summary,
     "analytics": _build_analytics,
+    "stockpile_allocation": _build_stockpile_allocation,
 }
 
 PSWDO_REPORT_TYPES = ("warehouse_inventory", "stock_movement", "analytics")
@@ -461,8 +560,14 @@ def build_report(report_type, filters, user=None):
         return None
     info = REPORT_TYPES[report_type]
     data = BUILDERS[report_type](filters)
+    event_label = "Typhoon Event"
+    event_name = filters["event"].event_name if filters["event"] else "All Events"
     if report_type == "warehouse_inventory":
         coverage = "Current Snapshot"
+    elif report_type == "stockpile_allocation":
+        # A forecast, not a history: the event/period filters don't apply.
+        coverage = f"Next {STOCKPILE_HORIZON_MONTHS} Months" + (f" ({data['window']})" if data.get("window") else "")
+        event_label, event_name = "Basis", "Typhoon forecast + other disasters reserve"
     elif filters["days"] == "all":
         coverage = "All Time"
     else:
@@ -474,10 +579,11 @@ def build_report(report_type, filters, user=None):
         "description": info["description"],
         "columns": data["columns"],
         "rows": data["rows"],
-        "record_count": len(data["rows"]),
+        "record_count": data.get("record_count", len(data["rows"])),
         "notes": data.get("notes"),
         "coverage": coverage,
-        "event_name": filters["event"].event_name if filters["event"] else "All Events",
+        "event_label": event_label,
+        "event_name": event_name,
         "municipality_label": filters["municipality"] if filters["municipality"] != "all" else "All Municipalities",
         "date_generated": ph_now(),
         "prepared_by": user.name if user else "PSWDO Officer",

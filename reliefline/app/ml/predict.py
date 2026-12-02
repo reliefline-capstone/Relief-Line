@@ -86,9 +86,14 @@ def forecast_lgu(lgu, months_ahead, start_month=None, include_current=False):
     window = _forecast_window(months_ahead, start_month, include_current)
     today = ph_today()
 
-    monthly_rate = [climatology.get(d.month, 0.0) for d in window]
-    expected_typhoons = sum(monthly_rate)
-    relief_events = expected_typhoons * L["p_relief"]
+    # Typhoons per month (PAGASA), weighted by how bad this municipality's storms in that month have been;
+    # a full year adds up to the plain typhoon count, so the 12-month total is unchanged. Older model files
+    # have no month weights (all 1.0).
+    month_weights = L.get("month_weights") or {}
+    expected_typhoons = sum(climatology.get(d.month, 0.0) for d in window)
+    monthly_rate = [climatology.get(d.month, 0.0) * month_weights.get(d.month, 1.0) for d in window]
+    storm_equivalents = sum(monthly_rate)
+    relief_events = storm_equivalents * L["p_relief"]
     # Expected need = how many relief operations to expect x packs a typical typhoon needs.
     lgu_expected_total = relief_events * L["severity"]["expected"]
     lgu_p90_raw = relief_events * L["severity"]["high"]
@@ -96,13 +101,13 @@ def forecast_lgu(lgu, months_ahead, start_month=None, include_current=False):
     lgu_p90_total = lgu_p90_raw * (1 + buffer)
     # 95% confidence interval of the expected need (from training); None on older model files.
     ci = L.get("expected_ci")
-    ci_low_total = expected_typhoons * ci["per_typhoon"][0] if ci else None
-    ci_high_total = expected_typhoons * ci["per_typhoon"][1] if ci else None
+    ci_low_total = storm_equivalents * ci["per_typhoon"][0] if ci else None
+    ci_high_total = storm_equivalents * ci["per_typhoon"][1] if ci else None
 
     months = []
     running_e = running_p = 0
     for d, rate in zip(window, monthly_rate):
-        frac = (rate / expected_typhoons) if expected_typhoons > 0 else 0.0
+        frac = (rate / storm_equivalents) if storm_equivalents > 0 else 0.0
         proj = max(int(round(lgu_expected_total * frac)), 0)
         p90 = max(int(round(lgu_p90_total * frac)), proj)
         running_e += proj
