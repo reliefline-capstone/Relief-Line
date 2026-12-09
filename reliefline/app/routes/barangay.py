@@ -1693,9 +1693,9 @@ REPORTS_MIME_TYPES = {
 REPORTS_EXTENSIONS = {"pdf": "pdf", "excel": "xlsx"}
 
 
-# The filters saved with a generated report (event and period).
+# The filters saved with a generated report (event and month).
 def _reports_filters_snapshot(filters):
-    return {"event_id": filters["event_id"], "days": filters["days"]}
+    return dict(filters["query"])
 
 
 # Rebuilds a past report file from its saved filters, so it can be downloaded again.
@@ -1717,33 +1717,24 @@ def _regenerate_barangay_report(log, barangay):
 @role_required("barangay_user")
 def reports():
     from app.models.report import ReportLog
-    from app.routes.report_data import BARANGAY_REPORT_TYPES, resolve_barangay_filters
+    from app.routes.report_data import BARANGAY_REPORT_TYPES
 
+    # The summary cards are all-time totals; each report has its own filters on its page.
     barangay = _own_barangay_or_404()
-    filters = resolve_barangay_filters(request.args)
-    active_events = DisasterEvent.query.filter_by(is_reference=False).order_by(DisasterEvent.start_date.desc()).all()
 
     my_reports = _own_submitted_reports(barangay.barangay_id)
     delivered = DistributionRecord.query.filter(
         DistributionRecord.barangay_id == barangay.barangay_id,
         DistributionRecord.dispatch_status == "delivered",
-        DistributionRecord.distribution_date >= filters["start_date"],
     ).all()
 
-    reports_generated = ReportLog.query.filter(
-        ReportLog.generated_by == current_user.user_id,
-        ReportLog.generated_at >= filters["start_date"],
-    ).count()
-    verified_count = len([
-        r for r in my_reports
-        if r.status in ACCEPTED_REPORT_STATUSES and r.submitted_at and r.submitted_at.date() >= filters["start_date"]
-    ])
+    reports_generated = ReportLog.query.filter(ReportLog.generated_by == current_user.user_id).count()
+    verified_count = len([r for r in my_reports if r.status in ACCEPTED_REPORT_STATUSES and r.submitted_at])
     packs_received = sum(d.quantity_released for d in delivered)
     completed_deliveries = len(delivered)
 
-    query_params = {"event_id": filters["event_id"] or "", "days": filters["days"]}
     report_cards = [
-        {"slug": slug, **info, "generate_url": url_for("barangay.report_view", report_type=slug, **query_params)}
+        {"slug": slug, **info, "generate_url": url_for("barangay.report_view", report_type=slug)}
         for slug, info in BARANGAY_REPORT_TYPES.items()
     ]
 
@@ -1762,17 +1753,9 @@ def reports():
             "download_url": url_for("barangay.report_download", report_id=log.report_id),
         })
 
-    coverage_range = "All Time" if filters["days"] == "all" else (
-        f"{filters['start_date'].strftime('%b %d')} - {ph_today().strftime('%b %d, %Y')}"
-    )
-
-
     return render_template(
         "barangay/reports.html",
         barangay=barangay,
-        active_events=active_events,
-        filters=filters,
-        coverage_range=coverage_range,
         reports_generated=reports_generated,
         verified_count=verified_count,
         packs_received=packs_received,
@@ -1788,18 +1771,22 @@ def reports():
 @login_required
 @role_required("barangay_user")
 def report_view(report_type):
-    from app.routes.report_data import BARANGAY_REPORT_TYPES, resolve_barangay_filters, build_barangay_report
+    from app.routes.report_data import (
+        BARANGAY_REPORT_TYPES, resolve_barangay_filters, build_barangay_report,
+        report_event_options,
+    )
 
     if report_type not in BARANGAY_REPORT_TYPES:
         abort(404)
     barangay = _own_barangay_or_404()
     filters = resolve_barangay_filters(request.args)
     report = build_barangay_report(report_type, barangay, filters, current_user)
-    active_events = relevant_active_events_query([barangay.city_municipality]).all()
 
     return render_template(
         "barangay/report_view.html",
-        report=report, filters=filters, active_events=active_events, barangay=barangay,
+        report=report, filters=filters, barangay=barangay,
+        export_args=_reports_filters_snapshot(filters),
+        event_options=report_event_options([barangay.city_municipality]),
     )
 
 

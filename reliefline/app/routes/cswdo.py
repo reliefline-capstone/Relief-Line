@@ -1747,9 +1747,9 @@ def _resolve_cswdo_report_filters(lgu):
     return filters
 
 
-# The filters saved with a generated report (event and period).
+# The filters saved with a generated report (event and month; the municipality is always the user's own).
 def _cswdo_report_filters_snapshot(filters):
-    return {"event_id": filters["event_id"], "days": filters["days"]}
+    return {k: v for k, v in filters["query"].items() if k != "municipality"}
 
 
 # Rebuilds a past report file from its saved filters, so it can be downloaded again.
@@ -1780,36 +1780,25 @@ def reports():
     if not lgu:
         abort(404)
 
-    filters = _resolve_cswdo_report_filters(lgu)
-    active_events = DisasterEvent.query.filter_by(is_reference=False).order_by(DisasterEvent.start_date.desc()).all()
-
+    # The summary cards are all-time totals; each report has its own filters on its page.
     barangay_ids = [b.barangay_id for b in Barangay.query.filter_by(city_municipality=lgu).all()]
 
     approved_q = AllocationRecord.query.filter(
         AllocationRecord.status.in_(("approved", "released")),
-        AllocationRecord.allocation_date >= filters["start_date"],
         AllocationRecord.barangay_id.in_(barangay_ids),
     )
     delivered_q = DistributionRecord.query.filter(
         DistributionRecord.dispatch_status == "delivered",
-        DistributionRecord.distribution_date >= filters["start_date"],
         DistributionRecord.barangay_id.in_(barangay_ids),
     )
-    if filters["event_id"]:
-        approved_q = approved_q.filter(AllocationRecord.event_id == filters["event_id"])
-        delivered_q = delivered_q.join(AllocationRecord).filter(AllocationRecord.event_id == filters["event_id"])
 
-    reports_generated = ReportLog.query.filter(
-        ReportLog.generated_by == current_user.user_id,
-        ReportLog.generated_at >= filters["start_date"],
-    ).count()
+    reports_generated = ReportLog.query.filter(ReportLog.generated_by == current_user.user_id).count()
     approved_requests = approved_q.count()
     packs_distributed = sum(d.quantity_released for d in delivered_q.all())
     completed_deliveries = delivered_q.count()
 
-    query_params = {"event_id": filters["event_id"] or "", "days": filters["days"]}
     report_cards = [
-        {"slug": slug, **info, "generate_url": url_for("cswdo.report_view", report_type=slug, **query_params)}
+        {"slug": slug, **info, "generate_url": url_for("cswdo.report_view", report_type=slug)}
         for slug, info in REPORT_TYPES.items()
     ]
 
@@ -1826,16 +1815,9 @@ def reports():
             "download_url": url_for("cswdo.report_download", report_id=log.report_id),
         })
 
-    coverage_range = "All Time" if filters["days"] == "all" else (
-        f"{filters['start_date'].strftime('%b %d')} - {ph_today().strftime('%b %d, %Y')}"
-    )
-
     return render_template(
         "cswdo/reports.html",
-        active_events=active_events,
         lgu=lgu,
-        filters=filters,
-        coverage_range=coverage_range,
         reports_generated=reports_generated,
         approved_requests=approved_requests,
         packs_distributed=packs_distributed,
@@ -1851,7 +1833,7 @@ def reports():
 @login_required
 @role_required("cswdo_admin", "system_admin")
 def report_view(report_type):
-    from app.routes.report_data import REPORT_TYPES, build_report
+    from app.routes.report_data import REPORT_TYPES, build_report, report_event_options
 
     if report_type not in REPORT_TYPES:
         abort(404)
@@ -1862,11 +1844,12 @@ def report_view(report_type):
 
     filters = _resolve_cswdo_report_filters(lgu)
     report = build_report(report_type, filters, current_user)
-    active_events = relevant_active_events_query([lgu]).all()
 
     return render_template(
         "cswdo/report_view.html",
-        report=report, filters=filters, active_events=active_events, lgu=lgu,
+        report=report, filters=filters, lgu=lgu,
+        export_args=_cswdo_report_filters_snapshot(filters),
+        event_options=report_event_options([lgu]),
     )
 
 

@@ -20,23 +20,13 @@
 
     <main class="dashboard-main">
 
-        <div class="rpt-topbar">
-            <a href="{{ url_for('pswdo.warehouse_reports') }}" class="wh-back-btn" title="Back" aria-label="Back">{{ icon('arrow-left', 18) }}</a>
-        {# The filters this report uses (event, municipality, period), with a link to change them. #}
-        <section class="rpt-filterbar">
-            <div class="rpt-filter-chips">
-                {{ icon('list', 14, '#2c5aa0') }}
-                <strong>Filters:</strong>
-                <span class="rpt-chip">{{ "Event" if report.event_label == "Typhoon Event" else report.event_label }}: {{ report.event_name }}</span>
-                <span class="rpt-chip">Municipality: {{ report.municipality_label }}</span>
-                <span class="rpt-chip">Date: {{ report.coverage }}</span>
-            </div>
-            <a href="{{ url_for('pswdo.warehouse_reports') }}" class="rpt-edit-filters">Edit Filters</a>
-        </section>
-        </div>
+        {# Back button and the filters this report uses (change them right here). #}
+        {% set back_url = url_for('pswdo.warehouse_reports') %}
+        {% set area_label = "Municipality" %}
+        {% include "_report_filterbar.html" %}
 
-        {% set pdf_url = url_for('reports.export_pdf', report_type=report.report_type, event_id=filters.event_id or '', municipality=filters.municipality, days=filters.days) %}
-        {% set excel_url = url_for('reports.export_excel', report_type=report.report_type, event_id=filters.event_id or '', municipality=filters.municipality, days=filters.days) %}
+        {% set pdf_url = url_for('reports.export_pdf', report_type=report.report_type, **export_args) %}
+        {% set excel_url = url_for('reports.export_excel', report_type=report.report_type, **export_args) %}
 
         {# Buttons: Export PDF, Export Excel, and Print. #}
         <section class="rpt-export-row">

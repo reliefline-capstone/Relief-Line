@@ -2121,40 +2121,30 @@ def warehouse_stock_movements_export():
 @role_required("pswdo_admin", "system_admin")
 def warehouse_reports():
     from app.models.report import ReportLog
-    from app.routes.report_data import REPORT_TYPES, PSWDO_REPORT_TYPES, resolve_filters
+    from app.routes.report_data import REPORT_TYPES, PSWDO_REPORT_TYPES
 
-    filters = resolve_filters(request.args)
-    active_events = DisasterEvent.query.filter_by(is_reference=False).order_by(DisasterEvent.start_date.desc()).all()
-
+    # The summary cards are all-time totals for the 3 municipalities;
+    # each report has its own filters on its page.
     barangay_ids = [b.barangay_id for b in Barangay.query.filter(
-        Barangay.city_municipality.in_(filters["lgus"])
+        Barangay.city_municipality.in_(TARGET_LGUS)
     ).all()]
 
     approved_q = AllocationRecord.query.filter(
         AllocationRecord.status.in_(("approved", "released")),
-        AllocationRecord.allocation_date >= filters["start_date"],
         AllocationRecord.barangay_id.in_(barangay_ids),
     )
     delivered_q = DistributionRecord.query.filter(
         DistributionRecord.dispatch_status == "delivered",
-        DistributionRecord.distribution_date >= filters["start_date"],
         DistributionRecord.barangay_id.in_(barangay_ids),
     )
-    if filters["event_id"]:
-        approved_q = approved_q.filter(AllocationRecord.event_id == filters["event_id"])
-        delivered_q = delivered_q.join(AllocationRecord).filter(AllocationRecord.event_id == filters["event_id"])
 
-    reports_generated = ReportLog.query.filter(
-        ReportLog.report_type.in_(PSWDO_REPORT_TYPES),
-        ReportLog.generated_at >= filters["start_date"],
-    ).count()
+    reports_generated = ReportLog.query.filter(ReportLog.report_type.in_(PSWDO_REPORT_TYPES)).count()
     approved_requests = approved_q.count()
     packs_distributed = sum(d.quantity_released for d in delivered_q.all())
     completed_deliveries = delivered_q.count()
 
-    query_params = {"event_id": filters["event_id"] or "", "municipality": filters["municipality"], "days": filters["days"]}
     report_cards = [
-        {"slug": slug, **REPORT_TYPES[slug], "generate_url": url_for("reports.view", report_type=slug, **query_params)}
+        {"slug": slug, **REPORT_TYPES[slug], "generate_url": url_for("reports.view", report_type=slug)}
         for slug in PSWDO_REPORT_TYPES
     ]
 
@@ -2171,16 +2161,8 @@ def warehouse_reports():
             "download_url": url_for("reports.download", report_id=log.report_id),
         })
 
-    coverage_range = "All Time" if filters["days"] == "all" else (
-        f"{filters['start_date'].strftime('%b %d')} - {ph_today().strftime('%b %d, %Y')}"
-    )
-
     return render_template(
         "pswdo/warehouse_reports.html",
-        active_events=active_events,
-        target_lgus=TARGET_LGUS,
-        filters=filters,
-        coverage_range=coverage_range,
         reports_generated=reports_generated,
         approved_requests=approved_requests,
         packs_distributed=packs_distributed,

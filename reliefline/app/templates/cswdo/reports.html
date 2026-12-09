@@ -24,22 +24,10 @@
                 <h2>Reports</h2>
                 <p>Generate, preview, and export operational reports · {{ lgu }}</p>
             </div>
-            {# Filters for the reports: typhoon event and period. #}
-            <form method="GET" class="gis-filters">
+            {# Search box to find a report type (each report has its own filters on its page). #}
+            <div class="gis-filters">
                 <input type="text" id="report-search" placeholder="Search report type..." autocomplete="off">
-                <select name="event_id" onchange="this.form.submit()">
-                    <option value="">All Events</option>
-                    {% for e in active_events %}
-                    <option value="{{ e.event_id }}" {{ 'selected' if filters.event_id == e.event_id }}>{{ e.event_name }}</option>
-                    {% endfor %}
-                </select>
-                <select name="days" onchange="this.form.submit()">
-                    <option value="7" {{ 'selected' if filters.days == 7 }}>Last 7 Days</option>
-                    <option value="30" {{ 'selected' if filters.days == 30 }}>Last 30 Days</option>
-                    <option value="90" {{ 'selected' if filters.days == 90 }}>Last 90 Days</option>
-                    <option value="all" {{ 'selected' if filters.days == 'all' }}>All Time</option>
-                </select>
-            </form>
+            </div>
         </section>
 
         {# 4 number cards: reports generated, approved requests, packs distributed, completed deliveries. #}

@@ -18,11 +18,10 @@ from app.models.barangay_status import BarangayDisasterStatus
 from app.models.barangay_report import BarangayReport
 
 from app.routes.pswdo import (
-    TARGET_LGUS, DISPATCH_STATUS_LABELS, PRIORITY_BY_STATUS,
+    TARGET_LGUS, DISPATCH_STATUS_LABELS,
     _load_warehouses, _lgu_burn_rate, _stock_recommendations,
     _relief_summary, _full_stock_movements,
 )
-from app.routes.prediction import _barangay_snapshot
 from app.utils.roles import ROLE_LABELS
 
 
@@ -155,12 +154,12 @@ REPORT_TYPES = {
     },
     "analytics": {
         "title": "Predictive Analytics Report",
-        "description": "Demand forecast, burn rate analysis, warehouse forecast, and system recommendations.",
+        "description": "Typhoon forecast per municipality - projected need, recommended stockpile, and stock held vs. shortfall.",
         "icon": "trending-up",
     },
     "stockpile_allocation": {
         "title": "Barangay Stockpile Allocation Report",
-        "description": "Each barangay's current stock, 12-month projected need, recommended stockpile, packs to give, and other-disasters reserve.",
+        "description": "Each barangay's current stock, projected need for the chosen period, recommended stockpile, packs to give, and other-disasters reserve.",
         "icon": "shield",
     },
 }
@@ -174,18 +173,72 @@ def _fmt_date(d):
     return d.strftime("%b %d, %Y") if d else "-"
 
 
-# Reads the report period filter (last 7, 30 or 90 days, or all time).
-def _parse_days(raw):
-    if raw is None or raw == "all":
-        return "all"
+# Which filters each report really uses, shown in the report page's header.
+# 'event' = typhoon event, 'date' = start and end date, 'municipality' = PSWDO only.
+# A report with no 'date' covers a fixed period (current snapshot, forecast or the event itself).
+REPORT_FILTERS = {
+    "relief_requests": ("event", "date"),
+    "distribution": ("event", "date"),
+    "warehouse_inventory": ("municipality",),
+    "stock_movement": ("municipality", "date"),
+    "municipality_summary": ("event", "date"),
+    "typhoon_summary": ("event",),
+    "analytics": ("municipality", "date"),
+    "stockpile_allocation": ("date",),
+}
+BARANGAY_REPORT_FILTERS = {
+    "damage_reports": ("event", "date"),
+    "relief_deliveries": ("event", "date"),
+    "stock_movements": ("event", "date"),
+}
+
+
+# Reads a date written like 2026-10-23 (None if empty or not a real date).
+def _parse_iso_date(raw):
     try:
-        days = int(raw)
-    except (TypeError, ValueError):
-        return "all"
-    return days if days in (7, 30, 90) else "all"
+        return date.fromisoformat(raw) if raw else None
+    except ValueError:
+        return None
 
 
-# Reads all report filters (event, municipality, period) and works out the date range.
+# Reads the date part of the filters: a start date and/or an end date (both included).
+# Reports saved before this filter existed may carry 'month' or 'last N days' instead.
+def _resolve_period(args):
+    date_from = _parse_iso_date(args.get("date_from"))
+    date_to = _parse_iso_date(args.get("date_to"))
+    if not (date_from or date_to):
+        try:
+            year, month = (int(p) for p in (args.get("month") or "").split("-"))
+            date_from = date(year, month, 1)
+            date_to = (date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)) - timedelta(days=1)
+        except (TypeError, ValueError):
+            days = args.get("days", type=int)
+            if days in (7, 30, 90):
+                date_from = ph_today() - timedelta(days=days)
+    if date_from and date_to and date_from > date_to:
+        date_from, date_to = date_to, date_from  # Picked backwards: swap them.
+
+    if date_from and date_to:
+        label = f"{_fmt_date(date_from)} to {_fmt_date(date_to)}"
+    elif date_from:
+        label = f"{_fmt_date(date_from)} to Present"
+    elif date_to:
+        label = f"Start to {_fmt_date(date_to)}"
+    else:
+        label = "All Dates"
+    iso_from = date_from.isoformat() if date_from else ""
+    iso_to = date_to.isoformat() if date_to else ""
+    return {
+        "date_from": iso_from,
+        "date_to": iso_to,
+        "start_date": date_from or date.min,
+        "end_date": date_to + timedelta(days=1) if date_to else None,  # Exclusive: the whole end day counts.
+        "period_label": label,
+        "query": {"date_from": iso_from, "date_to": iso_to},
+    }
+
+
+# Reads all report filters (event, municipality, start/end date) and works out the date range.
 def resolve_filters(args):
     event_id = args.get("event_id", type=int)
     event = DisasterEvent.query.get(event_id) if event_id else None
@@ -194,18 +247,31 @@ def resolve_filters(args):
     if municipality not in TARGET_LGUS:
         municipality = "all"
 
-    days = _parse_days(args.get("days"))
-
     lgus = [municipality] if municipality != "all" else list(TARGET_LGUS)
+    period = _resolve_period(args)
 
     return {
         "event": event,
         "event_id": event.event_id if event else None,
         "municipality": municipality,
         "lgus": lgus,
-        "days": days,
-        "start_date": ph_today() - timedelta(days=days) if days != "all" else date.min,
+        **period,
+        "query": {"event_id": event.event_id if event else "", "municipality": municipality, **period["query"]},
     }
+
+
+# The typhoon events to pick from in a report's Event filter: real (non-reference) events
+# that reached the given municipalities, newest first.
+def report_event_options(lgus):
+    return DisasterEvent.query.filter(
+        DisasterEvent.is_reference.is_(False),
+        db.or_(DisasterEvent.scope == "province", DisasterEvent.city_municipality.in_(lgus)),
+    ).order_by(DisasterEvent.start_date.desc()).all()
+
+
+# Applies the end date to a query column (nothing when no end date is picked).
+def _before_end(q, column, filters):
+    return q.filter(column < filters["end_date"]) if filters.get("end_date") else q
 
 
 # Collects the data for the Relief Requests report (requests, quantities, statuses).
@@ -215,6 +281,7 @@ def _build_relief_requests(filters):
         BarangayReport.status != "draft",
         BarangayReport.submitted_at >= filters["start_date"],
     )
+    q = _before_end(q, BarangayReport.submitted_at, filters)
     if filters["event_id"]:
         q = q.filter(BarangayReport.event_id == filters["event_id"])
     records = q.order_by(BarangayReport.submitted_at.desc()).all()
@@ -251,6 +318,7 @@ def _build_distribution(filters):
         Barangay.city_municipality.in_(filters["lgus"]),
         DistributionRecord.distribution_date >= filters["start_date"],
     )
+    q = _before_end(q, DistributionRecord.distribution_date, filters)
     if filters["event_id"]:
         q = q.join(AllocationRecord, DistributionRecord.allocation_id == AllocationRecord.allocation_id).filter(
             AllocationRecord.event_id == filters["event_id"]
@@ -318,7 +386,11 @@ def _build_stock_movement(filters):
     else:
         office_ids = [o.office_id for o in all_offices]
 
-    movements = [m for m in _full_stock_movements(office_ids) if m["when"] and m["when"] >= filters["start_date"]]
+    end = filters.get("end_date")
+    movements = [
+        m for m in _full_stock_movements(office_ids)
+        if m["when"] and m["when"] >= filters["start_date"] and (end is None or m["when"] < end)
+    ]
 
     rows = []
     for i, m in enumerate(movements, start=1):
@@ -331,30 +403,43 @@ def _build_stock_movement(filters):
     }
 
 
-# Collects the data for the Municipality Summary report
-# (affected families and food packs per municipality).
+# Collects the data for the Municipality Summary report (affected families and food packs
+# per municipality). Every column follows the same Event and date filters.
 def _build_municipality_summary(filters):
     rows = []
     for i, lgu in enumerate(filters["lgus"], start=1):
         barangay_ids = [b.barangay_id for b in Barangay.query.filter_by(city_municipality=lgu).all()]
-        summary = _relief_summary(barangay_ids, filters["event_id"])
 
-        affected_families = 0
-        if filters["event_id"]:
-            affected_families = db.session.query(db.func.sum(BarangayDisasterStatus.affected_families)).filter(
-                BarangayDisasterStatus.barangay_id.in_(barangay_ids),
-                BarangayDisasterStatus.event_id == filters["event_id"],
-            ).scalar() or 0
+        # Affected families = sum of the barangay reports (not drafts or declined ones).
+        fam_q = db.session.query(db.func.sum(BarangayReport.affected_families)).filter(
+            BarangayReport.barangay_id.in_(barangay_ids),
+            BarangayReport.status.notin_(("draft", "declined")),
+            BarangayReport.submitted_at >= filters["start_date"],
+        )
+        fam_q = _before_end(fam_q, BarangayReport.submitted_at, filters)
 
-        requests_submitted = AllocationRecord.query.filter(
+        # Relief requests (allocations) made in the period, with the packs delivered for them.
+        alloc_q = AllocationRecord.query.filter(
             AllocationRecord.barangay_id.in_(barangay_ids),
             AllocationRecord.allocation_date >= filters["start_date"],
-        ).count()
-        pct_delivered = round((summary["released"] / summary["requested"]) * 100) if summary["requested"] else 0
+        )
+        alloc_q = _before_end(alloc_q, AllocationRecord.allocation_date, filters)
+        if filters["event_id"]:
+            fam_q = fam_q.filter(BarangayReport.event_id == filters["event_id"])
+            alloc_q = alloc_q.filter(AllocationRecord.event_id == filters["event_id"])
+        allocations = alloc_q.all()
+        affected_families = int(fam_q.scalar() or 0)
+
+        requested = sum(a.predicted_quantity or 0 for a in allocations)
+        released = int(db.session.query(db.func.sum(DistributionRecord.quantity_released)).filter(
+            DistributionRecord.allocation_id.in_([a.allocation_id for a in allocations] or [0]),
+            DistributionRecord.dispatch_status == "delivered",
+        ).scalar() or 0)
+        pct_delivered = round((released / requested) * 100) if requested else 0
 
         rows.append([
-            i, lgu, f"{affected_families:,}", requests_submitted,
-            f"{summary['requested']:,}", f"{summary['released']:,}", f"{pct_delivered}%",
+            i, lgu, f"{affected_families:,}", len(allocations),
+            f"{requested:,}", f"{released:,}", f"{pct_delivered}%",
         ])
     return {
         "columns": ["#", "Municipality", "Affected Families", "Requests Submitted", "Packs Requested", "Packs Delivered", "% Delivered"],
@@ -365,6 +450,11 @@ def _build_municipality_summary(filters):
 # Collects the data for the Typhoon Event Summary report
 # (key numbers for one disaster event).
 def _build_typhoon_summary(filters):
+    # This report is about one event: with none picked, use the latest one.
+    if not filters["event"]:
+        latest = next(iter(report_event_options(filters["lgus"])), None)
+        if latest:
+            filters["event"], filters["event_id"] = latest, latest.event_id
     event = filters["event"]
     if not event:
         return {
@@ -414,56 +504,146 @@ def _build_typhoon_summary(filters):
     return {"columns": ["Metric", "Value"], "rows": rows}
 
 
-# Collects the data for the Analytics report (each barangay's status and relief received).
+# Status of a municipality's stock against what it should hold (forecast stockpile + reserve):
+# Sufficient at 100% or more, Low from 50%, Critical below 50% (same tiers as Predictive Analytics).
+def _cover_status(stock, target):
+    pct = round(stock / target * 100) if target else None
+    if pct is None or pct >= 100:
+        return pct, "Sufficient"
+    return pct, "Low" if pct >= 50 else "Critical"
+
+
+# Collects the data for the Predictive Analytics report: per municipality, the same typhoon forecast the
+# CSWDO/MSWDO Predictive Analytics page uses (95% CI need, recommended stockpile if the season is bad) plus
+# the other-disasters reserve, against the food packs held in its warehouse and barangays.
 def _build_analytics(filters):
-    barangays = Barangay.query.filter(Barangay.city_municipality.in_(filters["lgus"])).order_by(
-        Barangay.city_municipality, Barangay.barangay_name
-    ).all()
-    status_map = {}
-    if filters["event_id"]:
-        status_rows = BarangayDisasterStatus.query.filter_by(event_id=filters["event_id"]).all()
-        status_map = {r.barangay_id: r for r in status_rows}
+    from app.ml import predict as ml_predict
+    from app.models.barangay_inventory import BarangayInventory
 
-    snapshots = [_barangay_snapshot(b, status_map.get(b.barangay_id), filters["event_id"]) for b in barangays]
-
-    rows = []
-    for i, lgu in enumerate(filters["lgus"], start=1):
-        lgu_snaps = [s for s in snapshots if s["lgu"] == lgu]
-        packs_needed = sum(s["packs_needed"] for s in lgu_snaps)
-        delivered = sum(s["released"] for s in lgu_snaps)
-        remaining = max(packs_needed - delivered, 0)
-        pct_done = round((delivered / packs_needed) * 100) if packs_needed else 0
-        worst_rank = max((s["priority_rank"] for s in lgu_snaps), default=0)
-        worst_label = next((v["label"] for v in PRIORITY_BY_STATUS.values() if v["rank"] == worst_rank), "Unrated")
-        rows.append([i, lgu, f"{packs_needed:,}", f"{delivered:,}", f"{remaining:,}", f"{pct_done}%", worst_label])
-
+    first_month, months = _forecast_window_from_filters(filters)
     _, warehouses, _ = _load_warehouses()
-    notes = [f"{rec['title']} - {rec['detail']}" for rec in _stock_recommendations(warehouses)]
-    if not notes:
-        notes = ["No stock-transfer recommendations at this time - warehouse levels are healthy."]
+    rows, missing, window = [], [], None
+    totals = {"low": 0, "high": 0, "expected": 0, "rec": 0, "reserve": 0, "wh": 0, "brgy": 0, "short": 0}
+    has_ci = True
 
-    return {
-        "columns": ["#", "Municipality", "Packs Needed", "Delivered", "Remaining", "% Done", "Priority"],
-        "rows": rows,
-        "notes": notes,
-    }
+    for lgu in filters["lgus"]:
+        lf = ml_predict.forecast_lgu(lgu, months, start_month=first_month)
+        if lf is None:
+            missing.append(f"No trained forecast for {lgu} - it is left out of this report.")
+            continue
+        if window is None and lf["months"]:
+            first, last = lf["months"][0], lf["months"][-1]
+            window = f"{first['label']} {first['year']} - {last['label']} {last['year']}"
+
+        barangays = Barangay.query.filter_by(city_municipality=lgu).all()
+        reserve = sum(b.reserve_packs for b in barangays)
+        brgy_stock = int(db.session.query(db.func.sum(BarangayInventory.quantity_available)).filter(
+            BarangayInventory.barangay_id.in_([b.barangay_id for b in barangays] or [0]),
+            BarangayInventory.item_type == "food_pack",
+        ).scalar() or 0)
+        wh_stock = sum(w["food_pack_qty"] for w in warehouses
+                       if w["office"].office_type == "cswdo" and w["office"].area_covered == lgu)
+
+        recommended = lf["horizon_p90"]
+        # What the municipality should hold = bad-season stockpile + other-disasters reserve.
+        target = recommended + reserve
+        held = wh_stock + brgy_stock
+        shortfall = max(target - held, 0)
+        pct, status = _cover_status(held, target)
+
+        if lf["horizon_ci_low"] is None or lf["horizon_ci_high"] is None:
+            has_ci = False
+            need_txt = f"{lf['horizon_total']:,}"
+        else:
+            need_txt = f"{lf['horizon_ci_low']:,} - {lf['horizon_ci_high']:,}"
+            totals["low"] += lf["horizon_ci_low"]
+            totals["high"] += lf["horizon_ci_high"]
+        totals["expected"] += lf["horizon_total"]
+        totals["rec"] += recommended
+        totals["reserve"] += reserve
+        totals["wh"] += wh_stock
+        totals["brgy"] += brgy_stock
+        totals["short"] += shortfall
+
+        rows.append([
+            len(rows) + 1, lgu, need_txt, f"{recommended:,}", f"{reserve:,}",
+            f"{wh_stock:,}", f"{brgy_stock:,}", f"{shortfall:,}",
+            f"{pct}%" if pct is not None else "-", status,
+        ])
+
+    columns = [
+        "#", "Municipality", f"Projected Need, 95% CI ({months} mo)", "Recommended if Bad Season",
+        "Other Disasters Reserve", "Warehouse Stock", "Barangay Stock", "Shortfall", "Coverage", "Status",
+    ]
+    if not rows:
+        return {"columns": columns, "rows": [], "notes": missing or None, "window": window,
+                "record_count": 0, "months": months}
+
+    record_count = len(rows)
+    if record_count > 1:
+        total_pct, total_status = _cover_status(totals["wh"] + totals["brgy"], totals["rec"] + totals["reserve"])
+        rows.append([
+            "", "TOTAL",
+            f"{totals['low']:,} - {totals['high']:,}" if has_ci else f"{totals['expected']:,}",
+            f"{totals['rec']:,}", f"{totals['reserve']:,}", f"{totals['wh']:,}", f"{totals['brgy']:,}",
+            f"{totals['short']:,}", f"{total_pct}%" if total_pct is not None else "-", total_status,
+        ])
+
+    notes = [
+        f"Forecast window: {window} ({months} months)." if window else f"Forecast window: next {months} months.",
+        "Same typhoon forecast as the Predictive Analytics page. Projected Need is the 95% confidence interval "
+        "of the expected food pack need over the window." if has_ci else
+        "Same typhoon forecast as the Predictive Analytics page. Projected Need is the expected food pack need "
+        "over the window.",
+        "Recommended if Bad Season is the stockpile to hold in case the typhoon season is worse than usual; "
+        "Other Disasters Reserve is kept all year for fire, earthquake, etc.",
+        "Shortfall = Recommended if Bad Season + Other Disasters Reserve - (Warehouse Stock + Barangay Stock). "
+        "Coverage is the stock held as a % of that target (Sufficient 100%+, Low 50-99%, Critical below 50%).",
+    ]
+    notes += [f"{rec['title']} - {rec['detail']}" for rec in _stock_recommendations(warehouses)]
+    return {"columns": columns, "rows": rows, "notes": notes + missing, "window": window,
+            "record_count": record_count, "months": months}
+
+
+# The forecast months for the forecast reports (Stockpile Allocation, Predictive Analytics) from the Start/End Date filter.
+# The forecast is monthly, so the dates are widened to whole months; it starts no earlier than this month
+# and runs at most 24 months. With no dates: the next 12 months. Also fills the date pickers with the window.
+STOCKPILE_MAX_MONTHS = 24
+
+
+def _forecast_window_from_filters(filters):
+    from app.ml.predict import _add_months
+    today = ph_today()
+    this_month = date(today.year, today.month, 1)
+    start = filters["start_date"] if filters["start_date"] != date.min else None
+    end = filters["end_date"] - timedelta(days=1) if filters.get("end_date") else None
+
+    first = date(start.year, start.month, 1) if start else _add_months(this_month, 1)
+    first = max(first, this_month)
+    last = date(end.year, end.month, 1) if end else _add_months(first, STOCKPILE_HORIZON_MONTHS - 1)
+    months = (last.year - first.year) * 12 + (last.month - first.month) + 1
+    months = min(max(months, 1), STOCKPILE_MAX_MONTHS)
+    last_day = _add_months(first, months) - timedelta(days=1)
+
+    filters["date_from"], filters["date_to"] = first.isoformat(), last_day.isoformat()
+    return first, months
 
 
 # Collects the data for the Stockpile Allocation report: per barangay, its current food pack stock,
-# the 12-month projected need (95% CI), the recommended stockpile if the season is bad, the packs the CSWDO
+# the projected need over the chosen months (95% CI), the recommended stockpile if the season is bad, the packs the CSWDO
 # still has to give to reach that stockpile, and the year-round 'other disasters' reserve.
 def _build_stockpile_allocation(filters):
     from app.ml import predict as ml_predict
     from app.models.barangay_inventory import BarangayInventory
 
-    months = STOCKPILE_HORIZON_MONTHS
+    first_month, months = _forecast_window_from_filters(filters)
     multi_lgu = len(filters["lgus"]) > 1
     rows, missing, window = [], [], None
     totals = {"stock": 0, "low": 0, "high": 0, "expected": 0, "rec": 0, "give": 0, "reserve": 0}
     has_ci = True
 
     for lgu in filters["lgus"]:
-        lgu_forecast = ml_predict.forecast_lgu(lgu, months)
+        lgu_forecast = ml_predict.forecast_lgu(lgu, months, start_month=first_month)
         if lgu_forecast is None:
             missing.append(f"No trained forecast for {lgu} - it is left out of this report.")
             continue
@@ -482,7 +662,7 @@ def _build_stockpile_allocation(filters):
         # Same order as the Barangay Breakdown on Predictive Analytics: largest share of the forecast first.
         for share in sorted(ml_predict.share_breakdown(lgu), key=lambda r: r["share"], reverse=True):
             b = by_id[share["barangay_id"]]
-            fb = ml_predict.forecast_barangay(b, months)
+            fb = ml_predict.forecast_barangay(b, months, start_month=first_month)
             stock = on_hand.get(b.barangay_id)
             expected = fb["horizon_total"] if fb else 0
             low = fb["horizon_ci_low"] if fb else None
@@ -518,7 +698,8 @@ def _build_stockpile_allocation(filters):
         "Recommended if Bad Season", "Packs to Give", "Other Disasters Reserve",
     ]
     if not rows:
-        return {"columns": columns, "rows": [], "notes": missing or None, "window": window, "record_count": 0}
+        return {"columns": columns, "rows": [], "notes": missing or None, "window": window, "record_count": 0,
+                "months": months}
 
     record_count = len(rows)
     total_need = f"{totals['low']:,} - {totals['high']:,}" if has_ci else f"{totals['expected']:,}"
@@ -536,7 +717,8 @@ def _build_stockpile_allocation(filters):
         "(fire, earthquake, etc.) and is on top of Packs to Give.",
         f"Total packs to prepare (Packs to Give + Other Disasters Reserve): {totals['give'] + totals['reserve']:,}.",
     ] + missing
-    return {"columns": columns, "rows": rows, "notes": notes, "window": window, "record_count": record_count}
+    return {"columns": columns, "rows": rows, "notes": notes, "window": window, "record_count": record_count,
+            "months": months}
 
 
 BUILDERS = {
@@ -560,21 +742,34 @@ def build_report(report_type, filters, user=None):
         return None
     info = REPORT_TYPES[report_type]
     data = BUILDERS[report_type](filters)
+    used = REPORT_FILTERS[report_type]
+    event = filters["event"]
     event_label = "Typhoon Event"
-    event_name = filters["event"].event_name if filters["event"] else "All Events"
-    if report_type == "warehouse_inventory":
-        coverage = "Current Snapshot"
-    elif report_type == "stockpile_allocation":
-        # A forecast, not a history: the event/period filters don't apply.
-        coverage = f"Next {STOCKPILE_HORIZON_MONTHS} Months" + (f" ({data['window']})" if data.get("window") else "")
-        event_label, event_name = "Basis", "Typhoon forecast + other disasters reserve"
-    elif filters["days"] == "all":
+    event_name = event.event_name if event else "All Events"
+    if report_type in ("stockpile_allocation", "analytics"):
+        months = data.get("months") or STOCKPILE_HORIZON_MONTHS
+        coverage = (f"{data['window']} ({months} month{'s' if months != 1 else ''})" if data.get("window")
+                    else f"{months} months")
+    elif "date" in used:
+        coverage = filters["period_label"]
+    elif "event" in used and event:
+        # Event-based reports cover the event's own dates.
+        coverage = f"{_fmt_date(event.start_date)} - {_fmt_date(event.end_date) if event.end_date else 'Ongoing'}"
+    elif "event" in used:
         coverage = "All Time"
     else:
-        coverage = f"Last {filters['days']} Days"
+        coverage = "Current Snapshot"
+    # Reports without an Event filter say what they are based on instead.
+    if report_type in ("stockpile_allocation", "analytics"):
+        event_label, event_name = "Basis", "Typhoon forecast + other disasters reserve"
+    elif report_type == "warehouse_inventory":
+        event_label, event_name = "Basis", "Current warehouse stock"
+    elif report_type == "stock_movement":
+        event_label, event_name = "Movements", "All warehouse stock movements"
 
     return {
         "report_type": report_type,
+        "filters_used": used,
         "title": info["title"],
         "description": info["description"],
         "columns": data["columns"],
@@ -629,18 +824,17 @@ BARANGAY_REPORT_STATUS_LABELS = {
 }
 
 
-# Reads the barangay report filters (event and period).
+# Reads the barangay report filters (event and start/end date).
 def resolve_barangay_filters(args):
     event_id = args.get("event_id", type=int)
     event = DisasterEvent.query.get(event_id) if event_id else None
-
-    days = _parse_days(args.get("days"))
+    period = _resolve_period(args)
 
     return {
         "event": event,
         "event_id": event.event_id if event else None,
-        "days": days,
-        "start_date": ph_today() - timedelta(days=days) if days != "all" else date.min,
+        **period,
+        "query": {"event_id": event.event_id if event else "", **period["query"]},
     }
 
 
@@ -651,6 +845,7 @@ def _build_barangay_damage_reports(barangay, filters):
         BarangayReport.status != "draft",
         BarangayReport.created_at >= filters["start_date"],
     )
+    q = _before_end(q, BarangayReport.created_at, filters)
     if filters["event_id"]:
         q = q.filter(BarangayReport.event_id == filters["event_id"])
     records = q.order_by(BarangayReport.created_at.desc()).all()
@@ -674,6 +869,7 @@ def _build_barangay_relief_deliveries(barangay, filters):
         DistributionRecord.barangay_id == barangay.barangay_id,
         DistributionRecord.distribution_date >= filters["start_date"],
     )
+    q = _before_end(q, DistributionRecord.distribution_date, filters)
     if filters["event_id"]:
         q = q.join(AllocationRecord, DistributionRecord.allocation_id == AllocationRecord.allocation_id).filter(
             AllocationRecord.event_id == filters["event_id"]
@@ -703,6 +899,7 @@ def _build_barangay_stock_movements(barangay, filters):
         BarangayStockLog.barangay_id == barangay.barangay_id,
         BarangayStockLog.created_at >= filters["start_date"],
     )
+    q = _before_end(q, BarangayStockLog.created_at, filters)
     event = filters["event"]
     if event:
         q = q.filter(db.func.date(BarangayStockLog.created_at) >= event.start_date)
@@ -748,10 +945,11 @@ def build_barangay_report(report_type, barangay, filters, user=None):
         return None
     info = BARANGAY_REPORT_TYPES[report_type]
     data = BARANGAY_BUILDERS[report_type](barangay, filters)
-    coverage = "All Time" if filters["days"] == "all" else f"Last {filters['days']} Days"
+    coverage = filters["period_label"]
 
     return {
         "report_type": report_type,
+        "filters_used": BARANGAY_REPORT_FILTERS[report_type],
         "title": info["title"],
         "description": info["description"],
         "columns": data["columns"],

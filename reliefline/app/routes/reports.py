@@ -15,7 +15,9 @@ from app.models.disaster_event import DisasterEvent
 from app.models.report import ReportLog
 
 from app.routes.pswdo import TARGET_LGUS
-from app.routes.report_data import PSWDO_REPORT_TYPES, resolve_filters, build_report
+from app.routes.report_data import (
+    PSWDO_REPORT_TYPES, resolve_filters, build_report, report_event_options,
+)
 from app.routes.report_files import generate_file
 
 reports_bp = Blueprint("reports", __name__)
@@ -40,13 +42,9 @@ class _StoredArgs(dict):
         return value
 
 
-# The filters saved with a generated report (event, municipality, period).
+# The filters saved with a generated report (event, municipality, month).
 def _filters_snapshot(filters):
-    return {
-        "event_id": filters["event_id"],
-        "municipality": filters["municipality"],
-        "days": filters["days"],
-    }
+    return dict(filters["query"])
 
 
 # Rebuilds a past report file from its saved filters, so it can be downloaded again.
@@ -66,12 +64,12 @@ def view(report_type):
         abort(404)
     filters = resolve_filters(request.args)
     report = build_report(report_type, filters, current_user)
-    active_events = DisasterEvent.query.filter_by(is_reference=False).order_by(DisasterEvent.start_date.desc()).all()
     return render_template(
         "pswdo/report_view.html",
         report=report,
         filters=filters,
-        active_events=active_events,
+        export_args=_filters_snapshot(filters),
+        event_options=report_event_options(filters["lgus"]),
         target_lgus=TARGET_LGUS,
     )
 

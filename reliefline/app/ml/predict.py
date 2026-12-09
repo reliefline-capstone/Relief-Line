@@ -46,11 +46,13 @@ def _add_months(d, n):
 
 
 # Lists the months to forecast, e.g. the next 12 months starting next month
-# (or starting from a chosen month).
+# (or starting from a chosen month: a month number, or a date such as the report's Start Date).
 def _forecast_window(months_ahead, start_month=None, include_current=False):
     today = ph_today()
     base = _add_months(date(today.year, today.month, 1), 0 if include_current else 1)
-    if start_month and start_month != base.month:
+    if isinstance(start_month, date):
+        base = date(start_month.year, start_month.month, 1)
+    elif start_month and start_month != base.month:
         year = base.year if start_month > base.month else base.year + 1
         base = date(year, start_month, 1)
     return [_add_months(base, i) for i in range(months_ahead)]
@@ -85,7 +87,6 @@ def forecast_lgu(lgu, months_ahead, start_month=None, include_current=False):
     buffer = artifact["buffer"]
     window = _forecast_window(months_ahead, start_month, include_current)
     today = ph_today()
-
     # Typhoons per month (PAGASA), weighted by how bad this municipality's storms in that month have been;
     # a full year adds up to the plain typhoon count, so the 12-month total is unchanged. Older model files
     # have no month weights (all 1.0).

@@ -1,0 +1,74 @@
+{# Shared header of a report page: back button and the filters this report really uses #}
+{# (Event, Municipality, Start/End Date). Set them, then 'Apply Filters' reloads the report; fixed values show read-only. #}
+{# Needs: report, filters, back_url, area_label, event_options; target_lgus (PSWDO only). #}
+{% from "_macros.html" import icon with context %}
+{% set used = report.filters_used %}
+<div class="rpt-topbar">
+    <a href="{{ back_url }}" class="wh-back-btn" title="Back" aria-label="Back">{{ icon('arrow-left', 18) }}</a>
+    <form method="GET" class="rpt-filterbar">
+        <div class="rpt-filter-fields">
+
+            {# Event: a dropdown when the report is filtered by event, otherwise what it is based on. #}
+            {% if 'event' in used %}
+            <div class="rpt-filter-field rpt-filter-wide">
+                <span class="rpt-filter-label">Typhoon Event</span>
+                <select name="event_id" aria-label="Typhoon Event">
+                    {% if report.report_type != 'typhoon_summary' %}<option value="">All Events</option>{% endif %}
+                    {% for e in event_options %}
+                    <option value="{{ e.event_id }}" {{ 'selected' if filters.event_id == e.event_id }}>{{ e.event_name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            {% else %}
+            <div class="rpt-filter-field rpt-filter-wide">
+                <span class="rpt-filter-label">{{ report.event_label }}</span>
+                <span class="rpt-filter-fixed" title="{{ report.event_name }}">{{ report.event_name }}</span>
+            </div>
+            {% endif %}
+
+            {# Municipality: a dropdown for PSWDO, a fixed value for CSWDO/barangay users. #}
+            {% if 'municipality' in used and target_lgus %}
+            <div class="rpt-filter-field">
+                <span class="rpt-filter-label">Municipality</span>
+                <select name="municipality" aria-label="Municipality">
+                    <option value="all" {{ 'selected' if filters.municipality == 'all' }}>All Municipalities</option>
+                    {% for lgu in target_lgus %}
+                    <option value="{{ lgu }}" {{ 'selected' if filters.municipality == lgu }}>{{ lgu }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            {% else %}
+            <div class="rpt-filter-field">
+                <span class="rpt-filter-label">{{ area_label }}</span>
+                <span class="rpt-filter-fixed" title="{{ report.municipality_label }}">{{ report.municipality_label }}</span>
+            </div>
+            {% endif %}
+
+            {# Date: start and end date pickers when the report covers a chosen period (both optional), #}
+            {# otherwise its fixed period. #}
+            {% if 'date' in used %}
+            <div class="rpt-filter-field rpt-filter-date">
+                <span class="rpt-filter-label">Start Date</span>
+                <input type="date" name="date_from" aria-label="Start Date" value="{{ filters.date_from }}" max="{{ filters.date_to }}">
+            </div>
+            <div class="rpt-filter-field rpt-filter-date">
+                <span class="rpt-filter-label">End Date</span>
+                <input type="date" name="date_to" aria-label="End Date" value="{{ filters.date_to }}" min="{{ filters.date_from }}">
+            </div>
+            {% else %}
+            <div class="rpt-filter-field">
+                <span class="rpt-filter-label">Coverage</span>
+                <span class="rpt-filter-fixed" title="{{ report.coverage }}">{{ report.coverage }}</span>
+            </div>
+            {% endif %}
+        </div>
+
+        {# Reset link and Apply Filters button (only when the report has filters to change). #}
+        {% if 'event' in used or 'date' in used or ('municipality' in used and target_lgus) %}
+        <div class="rpt-filter-actions">
+            {% if request.args %}<a href="{{ request.path }}" class="rpt-reset-filters">Reset</a>{% endif %}
+            <button type="submit" class="rpt-apply-filters">Apply Filters</button>
+        </div>
+        {% endif %}
+    </form>
+</div>
